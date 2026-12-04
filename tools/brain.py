@@ -36,7 +36,10 @@ DEFAULTS = {
     "pull_on_start": True,
     "sync_push": True,
     "cap_warn": 0.8,
+    "remote": "origin",
+    "branch": "main",
 }
+REMOTE_SESSION = os.environ.get("CLAUDE_CODE_REMOTE") == "true"  # Claude Code cloud session (phone/web)
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -242,10 +245,34 @@ def cmd_search(a):
             rows = con.execute(sql, [f"%{t}%" for t in toks] + params + [a.n]).fetchall()
         if rows or a.raw:
             break
-    if not rows:
-        return print("no matches")
+    print("sessions (this machine):" if rows else "sessions (this machine): no matches")
     for rid, ts, proj, role, snip in rows:
         print(f"#{rid} {ts[:16].replace('T', ' ')} [{proj}] {role}: {' '.join(snip.split())}")
+    notes = search_notes(toks, a.project, a.n)
+    print("notes (synced brain files):" if notes else "notes (synced brain files): no matches")
+    for line in notes:
+        print(line)
+
+
+def search_notes(toks, project, limit):
+    """Plain-text search of the synced markdown, so recall works on any machine or in the cloud."""
+    toks = [t.lower() for t in toks]
+    dirs = ["checkpoints", "projects", "topics", "core"]
+    if project:
+        dirs = [f"checkpoints/{slug(project)}", f"projects/{slug(project)}"]
+    hits = []
+    for d in dirs:
+        for p in sorted((BRAIN / d).rglob("*.md"), reverse=True):  # newest checkpoints first
+            if "_template" in p.parts:
+                continue
+            for i, line in enumerate(read_text(p).splitlines(), 1):
+                low = line.lower()
+                score = sum(t in low for t in toks)
+                if score:
+                    hits.append((score, f"{p.relative_to(BRAIN).as_posix()}:{i}: {clip(line, 200)}"))
+    hits.sort(key=lambda h: -h[0])  # stable: keeps newest-first order within a score
+    best = hits[0][0] if hits else 0
+    return [h for s, h in hits if s == best][:limit]
 
 
 def cmd_context(a):
@@ -459,14 +486,20 @@ def sync(pull_only=False):
         if not pull_only:
             git("add", "-A")
             if git("diff", "--cached", "--quiet").returncode != 0:
-                git("commit", "-q", "-m", f"brain: sync from {HOST} {dt.datetime.now():%Y-%m-%d %H:%M}")
-        if cfg()["sync_push"] and git("remote").stdout.strip():
-            p = git("pull", "-q", "--rebase", "--autostash", timeout=15 if pull_only else 60)
-            if p.returncode != 0:
+                ident = [] if git("config", "user.email").stdout.strip() else \
+                    ["-c", "user.name=claude-brain", "-c", "user.email=claude-brain@localhost"]
+                where = "cloud" if REMOTE_SESSION else HOST
+                git(*ident, "commit", "-q", "-m", f"brain: sync from {where} {dt.datetime.now():%Y-%m-%d %H:%M}")
+        c = cfg()
+        remote, branch = c["remote"], c["branch"]
+        if c["sync_push"] and remote in git("remote").stdout.split():
+            # Explicit remote/branch so it also works from a cloud session sitting on a claude/... branch.
+            p = git("pull", "-q", "--rebase", "--autostash", remote, branch, timeout=15 if pull_only else 60)
+            if p.returncode != 0 and "couldn't find remote ref" not in (p.stderr or ""):
                 git("rebase", "--abort")
                 raise RuntimeError("pull failed: " + (p.stderr or p.stdout).strip()[:300])
             if not pull_only:
-                q = git("push", "-q")
+                q = git("push", "-q", remote, f"HEAD:refs/heads/{branch}")
                 if q.returncode != 0:
                     raise RuntimeError("push failed: " + q.stderr.strip()[:300])
         if err.exists():
@@ -586,8 +619,14 @@ def hook_userprompt(inp):
               "run /checkpoint (and /remember for durable facts) before continuing. If nothing, ignore this.")
 
 
-HOOKS = {"precompact": hook_precompact, "sessionstart": hook_sessionstart,
-         "sessionend": hook_sessionend, "userprompt": hook_userprompt}
+def hook_stop(inp):
+    """End of each turn: push brain edits right away (cheap no-op when nothing changed)."""
+    if (BRAIN / ".git").exists() and git("status", "--porcelain", timeout=10).stdout.strip():
+        spawn("sync")
+
+
+HOOKS = {"precompact": hook_precompact, "sessionstart": hook_sessionstart, "sessionend": hook_sessionend,
+         "userprompt": hook_userprompt, "stop": hook_stop}
 
 
 def cmd_hook(a):
@@ -675,7 +714,8 @@ def install_hooks(settings, remove=False):
             return [{"hooks": [{"type": "command", "command": sys.executable, "args": [me, "hook", ev],
                                 "timeout": timeout}]}]
         for ev, name, t in (("PreCompact", "precompact", 60), ("SessionStart", "sessionstart", 30),
-                            ("SessionEnd", "sessionend", 15), ("UserPromptSubmit", "userprompt", 5)):
+                            ("SessionEnd", "sessionend", 15), ("UserPromptSubmit", "userprompt", 5),
+                            ("Stop", "stop", 15)):
             hooks.setdefault(ev, []).extend(h(name, t))
     if not hooks:
         del data["hooks"]
@@ -706,9 +746,9 @@ def cmd_install(a):
     for name in [l.strip() for l in read_text(BRAIN / "skills.txt").splitlines()]:
         if not name or name.startswith("#"):
             continue
-        src, dst = BRAIN / "skills" / name, sk / name
+        src, dst = BRAIN / ".claude" / "skills" / name, sk / name
         if not src.exists():
-            say(f"skill {name}: missing in brain/skills, skipped")
+            say(f"skill {name}: missing in .claude/skills, skipped")
             continue
         if dst.exists() or is_link(dst):
             if not is_link(dst):
@@ -761,7 +801,7 @@ def cmd_install(a):
 
     # 5. hooks
     install_hooks(home / "settings.json")
-    say("hooks: PreCompact, SessionStart, SessionEnd, UserPromptSubmit added to ~/.claude/settings.json")
+    say("hooks: PreCompact, SessionStart, SessionEnd, UserPromptSubmit, Stop added to ~/.claude/settings.json")
 
     # 6. env var for humans and other tools
     if os.name == "nt":

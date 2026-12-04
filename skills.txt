@@ -1,4 +1,4 @@
-# Skills in ./skills/ to link into ~/.claude/skills/ (one folder name per line).
+# Skills in ./.claude/skills/ to link into ~/.claude/skills/ (one folder name per line).
 checkpoint
 recall
 load-project

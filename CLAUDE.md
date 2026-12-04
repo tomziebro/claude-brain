@@ -15,6 +15,10 @@ Always loaded (keep these tiny; caps are enforced by `stats`):
 
 Add a row when you add a topic file. Paths are relative to this file's folder.
 
+## Where the brain is
+- `<brain>`: on a desktop install, the "Brain repo" path in the global CLAUDE.md. In a cloud or phone session opened on this repo, it's the repo root.
+- `<brain-cli>`: on a desktop install, the "Brain CLI" command in the global CLAUDE.md. In a cloud session: `python3 tools/brain.py` from the repo root.
+
 ## Memory rules
 - Durable fact about the user or how they want you to work → `core/user.md`.
 - Lesson or decision **with its why** → the topic or project file it belongs to; only cross-cutting ones go in `core/memory.md`.

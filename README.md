@@ -1,71 +1,123 @@
 # claude-brain
 
-A portable, git-backed memory for Claude Code that keeps compaction from losing nuance, keeps sessions light, and moves with you between computers and models. It borrows the best ideas from Hermes-style agent memory (tiny always-loaded core, searchable session archive, size-pressure consolidation, periodic "save anything?" nudges) and keeps everything as plain markdown in your own repo.
+A portable, git-backed memory for Claude Code. It keeps compaction from losing nuance, keeps sessions light, and goes with you between computers, your phone, and other models.
 
-Windows-first. Also works on macOS and Linux. Python 3.8+ standard library only; no packages to install.
+It borrows the best ideas from Hermes-style agent memory: a tiny always-loaded core, a searchable session archive, size-pressure consolidation, and periodic "save anything?" nudges. Everything stays plain markdown in a repo you own.
+
+Windows-first; also macOS and Linux. Python standard library only; nothing to install.
+
+**New here?** Read [examples/walkthrough.md](examples/walkthrough.md) first. It shows a full day with real output.
+
+## Requirements
+
+- [Claude Code](https://code.claude.com) (desktop CLI; on Windows it uses Git Bash)
+- Python 3.8+ (on Windows, from python.org with "Add python.exe to PATH" ticked)
+- Git, and a GitHub account for syncing
+- For phone use: the Claude app (iOS or Android)
 
 ## How it works
 
 | Layer | What | Cost per session |
 |---|---|---|
-| Router | `CLAUDE.md`: a table saying which file to read for which task | always loaded, small |
-| Core | `core/user.md`, `core/memory.md`, with hard size caps | always loaded, ~3k tokens max |
-| Topics / projects | `topics/*.md`, `projects/<name>/AGENTS.md` | loaded only when the task needs them |
+| Router | `CLAUDE.md`: which file to read for which task | always loaded, small |
+| Core | `core/user.md`, `core/memory.md`, hard size caps | always loaded, ~3k tokens max |
+| Topics / projects | `topics/*.md`, `projects/<name>/AGENTS.md` | only when the task needs them |
 | Checkpoints | `checkpoints/<project>/*.md`: decisions, constraints, open threads | injected only after compaction or resume |
 | Session archive | SQLite FTS5 index of your Claude Code transcripts (`.local/brain.db`) | zero until you `/recall` |
 
-**Hooks** (added to `~/.claude/settings.json` by the installer):
+**Hooks:**
+- **PreCompact** saves a safety-net checkpoint from the transcript and tells the summarizer to keep constraints, decisions with their why, exact identifiers, and failures.
+- **SessionStart** pulls the latest brain. After compaction or resume it re-injects the latest checkpoint.
+- **Stop** pushes brain changes at the end of any turn that changed them.
+- **SessionEnd** indexes the transcript and syncs.
+- **UserPromptSubmit** nudges a `/checkpoint` every 15 prompts.
 
-- **PreCompact** saves a safety-net checkpoint from the transcript (your first request and recent messages verbatim, tasks, files edited) and gives the compaction summarizer instructions to keep constraints, decisions with their why, exact identifiers, and failures.
-- **SessionStart** pulls the latest brain from git on startup. After compaction or resume it re-injects the latest checkpoint, so nuance the summary dropped comes back. It also warns when a file is near its cap or a sync failed.
-- **SessionEnd** indexes the transcript and commits and pushes the brain in the background.
-- **UserPromptSubmit** nudges the agent to `/checkpoint` every N prompts (default 15). It costs a few tokens once per 15 prompts.
+**Skills** (in `.claude/skills/`): `/checkpoint`, `/recall`, `/load-project`, `/consolidate`, `/remember`.
 
-**Skills:** `/checkpoint`, `/recall`, `/load-project`, `/consolidate`, `/remember`.
+## Install
 
-## Install (Windows)
-
-1. Use this repo as a template and create your own **private** copy. GitHub forks of public repos can't be made private, so use **"Use this template"** instead of Fork.
-2. Clone it, e.g. `git clone https://github.com/<you>/claude-brain %USERPROFILE%\claude-brain`.
-3. Double-click `install.cmd`, or run `powershell -ExecutionPolicy Bypass -File .\install.ps1` from the repo folder. (Running `.\install.ps1` directly fails on downloaded copies because Windows blocks unsigned downloaded scripts.)
+1. Create your own **private** copy: **Use this template → Create a new repository → Private**. GitHub forks of public repos can't be made private, so use the template button rather than Fork.
+2. Clone it, e.g. to `C:\Users\<you>\claude-brain`.
+3. **Windows:** double-click `install.cmd`. Running `.\install.ps1` directly fails on downloaded copies, because Windows blocks unsigned downloaded scripts. **macOS/Linux:** `./install.sh`.
 4. Restart Claude Code.
 
-On macOS or Linux, run `./install.sh` instead.
-
 The installer is safe to re-run. It:
-- adds a marked block to `~/.claude/CLAUDE.md` that imports the router (your existing content is kept);
-- links each skill in `skills.txt` into `~/.claude/skills/` (a directory junction on Windows, so no admin rights are needed);
-- for each repo in `repos.txt`, creates `projects/<name>/AGENTS.md` and links it into the repo, then adds the links to that repo's `.git/info/exclude` so the repo stays clean;
+- writes a marked block into `~/.claude/CLAUDE.md` that imports the router (your own content there is kept);
+- links each skill in `skills.txt` into `~/.claude/skills/` (directory junctions on Windows, so no admin rights are needed);
+- creates `projects/<name>/AGENTS.md` for each repo in `repos.txt`, links it into the repo, and adds the links to that repo's `.git/info/exclude` (not `.gitignore`), so the repo stays clean;
 - merges hooks into `~/.claude/settings.json` (backed up once to `settings.json.bak-brain`);
 - indexes your existing transcripts.
 
-The per-repo `AGENTS.md` symlink needs Windows Developer Mode, which lets non-Claude agents read it. Without it, the repo gets a one-line `CLAUDE.md` import instead, which Claude Code still follows.
+## Check that it's working
+
+1. `python tools/brain.py stats` lists your files and sizes and ends with `index: N messages (fts5)`.
+2. In Claude Code, run `/checkpoint`. A new file appears under `checkpoints/`, and a commit appears on GitHub within a few seconds.
+3. Run `/recall checkpoint`. It finds the checkpoint under "notes".
+4. `.local/errors.log` should be absent or empty. Hooks never block Claude Code; they log there instead.
 
 ## Daily use
 
 Mostly nothing: the hooks run on their own. When useful:
 - `/checkpoint` after an important decision. It's better than the automatic one because the agent writes the why.
-- `/recall terraform state lock` searches every past session.
-- `/load-project website` when switching projects or machines.
+- `/recall terraform state lock` searches past sessions and the synced notes.
+- `/load-project website` when switching projects, machines, or devices.
+- `/remember always use --force-with-lease` saves a durable rule to the right file.
 - `/consolidate` when a nudge says a file is near its cap.
 
-CLI: `python tools/brain.py stats | search | context | checkpoint | projects | sync | index`.
+Content examples: [examples/](examples/).
+
+## Phone and other devices
+
+There are two ways to use the brain from the Claude app:
+
+| | Remote Control | Cloud session on your brain repo |
+|---|---|---|
+| What it is | Your phone steers the Claude Code session running on your PC | Claude Code runs in Anthropic's cloud on a clone of your brain repo |
+| Start it | On the PC, `/remote-control` in a session, or turn on "Enable Remote Control for all sessions" in `/config`. Then open the session in the app | App → **Code** tab → new session → pick your brain repo |
+| Brain features | All of them: it's your PC | Router, core, skills, and checkpoints; hooks run from the repo's `.claude/settings.json` |
+| Needs | PC on and online | Nothing on the PC |
+| Best for | Continuing real work on your repos | Notes, planning, recall, and checkpoints when the PC is off |
+
+In a cloud session, the brain's own `.claude/settings.json` hooks run only when `CLAUDE_CODE_REMOTE=true`, so they never double-fire on your PC. Changes there are pushed straight to `main`, and your PC pulls them at its next session start. Cloud sessions can't see your PC's search index, so `/recall` there searches only the synced notes.
+
+Cloud sessions load a repo's hooks only when the session has **one** repository. Open the brain repo on its own.
 
 ## Moving between computers
 
-The git repo holds the router, core, topics, projects and checkpoints. Search indexes and logs stay in `.local/` on each machine (gitignored). On a new machine: clone, then run the installer. Repo paths that differ per machine go in `repos.local.txt` (same format, gitignored). A `repos.txt` entry with a git URL is cloned automatically if the repo is missing.
+Git holds the router, core, topics, projects, and checkpoints. The search index and logs stay in `.local/` on each machine. On a new machine, clone and run the installer. Paths that differ per machine go in `repos.local.txt` (gitignored). A `repos.txt` entry with a git URL is cloned automatically if the repo is missing.
 
 ## Moving between models
 
-Everything is plain markdown plus a CLI any agent can run from a shell. `AGENTS.md` is the per-repo file several other coding agents read. Point any other tool at `CLAUDE.md` (the router) and `core/`.
+It's all plain markdown plus a CLI any agent can run from a shell. `AGENTS.md` is the per-repo file several other coding agents read. Point any other tool at `CLAUDE.md` (the router) and `core/`. The per-repo `AGENTS.md` symlink needs Windows Developer Mode; without it, the repo gets a one-line `CLAUDE.md` import instead, which only Claude Code reads.
 
-## Phone
+## Extending
 
-The Android app doesn't run local hooks. To use your brain on your phone, start a Claude Code cloud session on your private brain repo. Its `CLAUDE.md` loads automatically, and you can ask it to read a project's `AGENTS.md` or latest checkpoint.
+- **Topic:** add `topics/<topic>.md` with `cap:` frontmatter, then a row in the router table in `CLAUDE.md`.
+- **Skill:** add `.claude/skills/<name>/SKILL.md`, add `<name>` to `skills.txt`, and re-run the installer.
+- **Repo:** add a line to `repos.txt` and re-run the installer.
+
+## Updating your private copy from this template
+
+```
+git remote add template https://github.com/tomziebro/claude-brain.git   # once
+git pull template main
+```
+Then re-run the installer.
+
+## Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| `install.ps1 cannot be loaded ... not digitally signed` | Use `install.cmd`, or `powershell -ExecutionPolicy Bypass -File .\install.ps1` |
+| `indexed 0 messages` | Normal on a machine where you haven't used Claude Code yet |
+| Repo got `CLAUDE.md` but no `AGENTS.md` | Windows Developer Mode is off; Claude still works, other agents won't see it |
+| `BRAIN: last sync failed` at session start | Run `python tools/brain.py sync` and read the error, usually a merge conflict. Resolve it with git, then sync again |
+| Skills missing after updating from the template | Re-run the installer; skill links moved from `skills/` to `.claude/skills/` |
+| Hooks not firing | `/hooks` in Claude Code lists them; check `.local/errors.log` |
 
 ## Safety
 
-- The brain syncs to a remote. Never put secrets, credentials, or sensitive work data in it, including in checkpoints, which quote your messages.
+- The brain syncs to GitHub. Never put secrets, credentials, or sensitive work data in it, including checkpoints, which quote your messages.
 - On a machine whose work must not leave it, set `"sync_push": false` in `.local/config.json`, or use a remote your employer approves.
 
 ## Config
@@ -79,7 +131,12 @@ Defaults are in `config.json`. Override them per machine in `.local/config.json`
 | `inject_max_bytes` | 3000 | max checkpoint text injected after compaction or resume |
 | `startup_inject` | `pointer` | `full` injects the checkpoint on every startup |
 | `pull_on_start` | true | `git pull` the brain when a session starts |
-| `sync_push` | true | commit + push after compaction and at session end |
+| `sync_push` | true | commit and push brain changes |
+| `remote` / `branch` | `origin` / `main` | where sync pulls from and pushes to |
 | `cap_warn` | 0.8 | fraction of a file's cap that triggers a consolidate nudge |
 
 Uninstall the hooks with `python tools/brain.py uninstall`.
+
+## Status
+
+Tested end to end on Linux, including a simulated cloud session pushing from a `claude/` branch. Installed on Windows 11 with Python 3.11. The phone workflows follow the Claude Code docs but haven't yet been run from a real phone. Please open an issue with what you find.
