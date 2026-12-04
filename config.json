@@ -1,0 +1,11 @@
+{
+  "transcripts_dir": "~/.claude/projects",
+  "nudge_every": 15,
+  "checkpoint_keep": 5,
+  "checkpoint_max_bytes": 4000,
+  "inject_max_bytes": 3000,
+  "startup_inject": "pointer",
+  "pull_on_start": true,
+  "sync_push": true,
+  "cap_warn": 0.8
+}

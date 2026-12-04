@@ -1,0 +1,5 @@
+# Repos that get a project brain linked in.
+# Format: name | path on this machine | git url (optional; cloned if the path is missing)
+# Paths may use ~ and %VARS% / $VARS. Per-machine path overrides go in repos.local.txt (gitignored), same format.
+# Example:
+# website | ~/src/website | https://github.com/you/website.git

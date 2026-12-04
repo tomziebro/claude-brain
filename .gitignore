@@ -1,0 +1,5 @@
+# Per-machine state: search index, logs, locks, local config. Never synced.
+.local/
+repos.local.txt
+__pycache__/
+*.pyc
