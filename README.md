@@ -157,4 +157,4 @@ Uninstall the hooks with `python tools/brain.py uninstall`.
 
 ## Status
 
-Tested end to end on Linux, including a simulated cloud session pushing from a `claude/` branch. Installed on Windows 11 with Python 3.11. The phone workflows follow the Claude Code docs but haven't yet been run from a real phone. Please open an issue with what you find.
+Tested end to end on Linux, including a simulated cloud session pushing from a `claude/` branch. Installed on Windows 11 with Python 3.11. Also tested from a real phone cloud session: it checkpointed and pushed to main as expected. Open an issue with what you find.
