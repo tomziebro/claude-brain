@@ -1,6 +1,11 @@
 # claude-brain
 
-A portable, git-backed memory for Claude Code. It keeps compaction from losing nuance, keeps sessions light, and goes with you between computers, your phone, and other models.
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+![Python 3.8+](https://img.shields.io/badge/python-3.8%2B-blue)
+![Platform](https://img.shields.io/badge/platform-windows%20%7C%20macos%20%7C%20linux-lightgrey)
+![Dependencies: none](https://img.shields.io/badge/dependencies-stdlib%20only-brightgreen)
+
+A portable, git-backed memory for Claude Code. It keeps compaction from losing nuance, keeps sessions light, and goes with you between computers and your phone. See [Compatibility](#compatibility) for how far it reaches beyond Claude Code.
 
 It borrows the best ideas from Hermes-style agent memory: a tiny always-loaded core, a searchable session archive, size-pressure consolidation, and periodic "save anything?" nudges. Everything stays plain markdown in a repo you own.
 
@@ -86,9 +91,22 @@ Cloud sessions load a repo's hooks only when the session has **one** repository.
 
 Git holds the router, core, topics, projects, and checkpoints. The search index and logs stay in `.local/` on each machine. On a new machine, clone and run the installer. Paths that differ per machine go in `repos.local.txt` (gitignored). A `repos.txt` entry with a git URL is cloned automatically if the repo is missing.
 
-## Moving between models
+## Compatibility
 
-It's all plain markdown plus a CLI any agent can run from a shell. `AGENTS.md` is the per-repo file several other coding agents read. Point any other tool at `CLAUDE.md` (the router) and `core/`. The per-repo `AGENTS.md` symlink needs Windows Developer Mode; without it, the repo gets a one-line `CLAUDE.md` import instead, which only Claude Code reads.
+The content and the automation are separate, and they travel differently.
+
+**Portable as-is — no changes needed:**
+- The markdown itself: `CLAUDE.md`, `core/`, `topics/`, `checkpoints/`. Any tool that can read files can read these.
+- `projects/<name>/AGENTS.md` — this is the same filename other coding agents (OpenAI's Codex CLI, Cursor, and others) already look for in a repo, so a project brain written here is already usable there.
+- `tools/brain.py` — a stdlib CLI. Any agent with shell access can run `search`, `checkpoint new`, `stats`, etc. directly, even one that has no idea this project exists.
+
+**Claude Code-specific — doesn't transfer:**
+- The hooks (`PreCompact`, `SessionStart`, `Stop`, `SessionEnd`, `UserPromptSubmit`) are Claude Code's own mechanism. Other tools have different, and sometimes no, equivalent. Without a hook, you lose the automatic parts: the pre-compaction safety net, the startup pull, and the background push. Everything still works by running the CLI and skills by hand.
+- The `.claude/skills/` format is Claude Code's. The instructions inside each `SKILL.md` are plain enough to copy into another tool's equivalent (a Cursor rule, a Codex prompt file), but that's a manual port, not automatic.
+
+If you wire this up with another agent, a PR describing what you did (and which hook, if any, you used in its place) is welcome — see `CONTRIBUTING.md`.
+
+The per-repo `AGENTS.md` symlink needs Windows Developer Mode; without it, the repo gets a one-line `CLAUDE.md` import instead, which only Claude Code reads.
 
 ## Extending
 
