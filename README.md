@@ -95,16 +95,16 @@ Git holds the router, core, topics, projects, and checkpoints. The search index 
 
 The content and the automation are separate, and they travel differently.
 
-**Portable as-is — no changes needed:**
+**Portable as-is, no changes needed:**
 - The markdown itself: `CLAUDE.md`, `core/`, `topics/`, `checkpoints/`. Any tool that can read files can read these.
-- `projects/<name>/AGENTS.md` — this is the same filename other coding agents (OpenAI's Codex CLI, Cursor, and others) already look for in a repo, so a project brain written here is already usable there.
-- `tools/brain.py` — a stdlib CLI. Any agent with shell access can run `search`, `checkpoint new`, `stats`, etc. directly, even one that has no idea this project exists.
+- `projects/<name>/AGENTS.md`. This is the same filename other coding agents (OpenAI's Codex CLI, Cursor, and others) already look for in a repo, so a project brain written here is already usable there.
+- `tools/brain.py`, a stdlib CLI. Any agent with shell access can run `search`, `checkpoint new`, `stats`, etc. directly, even one that has no idea this project exists.
 
-**Claude Code-specific — doesn't transfer:**
+**Claude Code specific, doesn't transfer:**
 - The hooks (`PreCompact`, `SessionStart`, `Stop`, `SessionEnd`, `UserPromptSubmit`) are Claude Code's own mechanism. Other tools have different, and sometimes no, equivalent. Without a hook, you lose the automatic parts: the pre-compaction safety net, the startup pull, and the background push. Everything still works by running the CLI and skills by hand.
 - The `.claude/skills/` format is Claude Code's. The instructions inside each `SKILL.md` are plain enough to copy into another tool's equivalent (a Cursor rule, a Codex prompt file), but that's a manual port, not automatic.
 
-If you wire this up with another agent, a PR describing what you did (and which hook, if any, you used in its place) is welcome — see `CONTRIBUTING.md`.
+If you wire this up with another agent, a PR describing what you did (and which hook, if any, you used in its place) is welcome. See `CONTRIBUTING.md`.
 
 The per-repo `AGENTS.md` symlink needs Windows Developer Mode; without it, the repo gets a one-line `CLAUDE.md` import instead, which only Claude Code reads.
 

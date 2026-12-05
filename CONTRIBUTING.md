@@ -12,8 +12,8 @@ Open an issue with:
 ## Proposing a change
 
 1. Fork the repo (or branch, if you have push access).
-2. Keep `tools/brain.py` stdlib-only — no new pip dependencies. If a feature genuinely needs one, discuss it in an issue first.
-3. Test on at least the platform you're changing (Windows paths and macOS/Linux paths diverge in a few places — `tools/brain.py`'s `link_dir`, `install.ps1`, `install.sh`).
+2. Keep `tools/brain.py` stdlib-only. No new pip dependencies. If a feature genuinely needs one, discuss it in an issue first.
+3. Test on at least the platform you're changing. Windows paths and macOS/Linux paths diverge in a few places: `tools/brain.py`'s `link_dir`, `install.ps1`, `install.sh`.
 4. Update `README.md` and, if relevant, `examples/` to match.
 5. Open a PR with what you tested and on what OS.
 
@@ -26,4 +26,4 @@ Open an issue with:
 
 ## Project layout
 
-See the table in `README.md` under "How it works." `tools/brain.py` is a single file by design — it's meant to be readable top to bottom, not spread across a package.
+See the table in `README.md` under "How it works." `tools/brain.py` is a single file by design. It's meant to be readable top to bottom, not spread across a package.
