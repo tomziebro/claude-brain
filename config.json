@@ -7,5 +7,6 @@
   "startup_inject": "pointer",
   "pull_on_start": true,
   "sync_push": true,
-  "cap_warn": 0.8
+  "cap_warn": 0.8,
+  "secret_scan": "auto"
 }

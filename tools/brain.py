@@ -7,6 +7,7 @@
   brain.py context ID [-k 3]       messages around a search hit
   brain.py checkpoint new|show|list [--project P] [--kind manual|auto]
   brain.py projects | stats | dedupe FILE | prune | sync [--pull-only]
+  brain.py scan [--range A..B]     secret scan of staged changes (or commits); exit 1 if found
   brain.py hook precompact|sessionstart|sessionend|userprompt   (called by Claude Code)
 """
 import argparse
@@ -14,6 +15,7 @@ import datetime as dt
 import json
 import os
 import re
+import shutil
 import socket
 import sqlite3
 import subprocess
@@ -26,6 +28,7 @@ LOCAL = BRAIN / ".local"
 HOST = re.sub(r"[^A-Za-z0-9-]+", "-", socket.gethostname()).strip("-").lower() or "host"
 MARK_START, MARK_END = "<!-- brain:start -->", "<!-- brain:end -->"
 PROJECT_MARK = "<!-- brain:project -->"
+HOOK_MARK = "# brain:secret-scan"
 DEFAULTS = {
     "transcripts_dir": "~/.claude/projects",
     "nudge_every": 15,
@@ -36,6 +39,7 @@ DEFAULTS = {
     "pull_on_start": True,
     "sync_push": True,
     "cap_warn": 0.8,
+    "secret_scan": "auto",
     "remote": "origin",
     "branch": "main",
 }
@@ -469,6 +473,81 @@ def git(*args, timeout=60):
                           timeout=timeout, env=env)
 
 
+# ---------------------------------------------------------------- secret scan
+# used only when gitleaks isn't installed. high-confidence token shapes, so false alarms stay rare.
+BASIC_RULES = [
+    ("private-key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY")),
+    ("aws-access-key", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
+    ("github-token", re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{60,})")),
+    ("anthropic-key", re.compile(r"\bsk-ant-[A-Za-z0-9_-]{20,}")),
+    ("openai-key", re.compile(r"\bsk-(?:proj-)?[A-Za-z0-9_-]{32,}")),
+    ("slack-token", re.compile(r"\bxox[abposr]-[A-Za-z0-9-]{10,}")),
+    ("google-api-key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}")),
+    ("stripe-key", re.compile(r"\b[rs]k_live_[0-9A-Za-z]{20,}")),
+    ("password-assignment", re.compile(r"(?i)\b(?:password|passwd|pwd|secret|api[_-]?key|token)\b\s*[:=]\s*['\"]?[^\s'\"<>]{8,}")),
+]
+
+
+def _basic_scan(target):
+    """Scan added lines of the staged diff (target 'staged') or of a commit range."""
+    if target == "staged":
+        out = git("diff", "--cached", "-U0", "--no-color", timeout=60).stdout
+    else:
+        out = git("log", "-p", "-U0", "--no-color", "--format=", target, timeout=60).stdout
+    hits, f, ln = [], "?", 0
+    for line in out.splitlines():
+        if line.startswith("+++ "):
+            f = line[6:] if line.startswith("+++ b/") else line[4:]
+        elif line.startswith("@@"):
+            m = re.search(r"\+(\d+)", line)
+            ln = int(m.group(1)) - 1 if m else 0
+        elif line.startswith("+"):
+            ln += 1
+            if "gitleaks:allow" in line:
+                continue
+            for name, rx in BASIC_RULES:
+                if rx.search(line):
+                    hits.append(f"{f}:{ln} ({name})")
+                    break
+    return hits
+
+
+def scan(target="staged"):
+    """Secret scan before a commit or push. target: 'staged' or a git range like origin/main..HEAD.
+    Returns (ok, message). Uses gitleaks when installed, else a basic built-in scan."""
+    mode = str(cfg()["secret_scan"]).lower()
+    if mode == "off":
+        return True, "secret scan off"
+    gl = shutil.which("gitleaks")
+    if gl:
+        args = [gl, "git", "--no-banner", "--redact", "--exit-code", "3",
+                "--report-format", "json", "--report-path", "-"]
+        args += ["--pre-commit", "--staged"] if target == "staged" else ["--log-opts", target]
+        r = subprocess.run(args + [str(BRAIN)], capture_output=True, text=True, timeout=180)
+        if r.returncode == 0:
+            return True, "gitleaks: no leaks"
+        if r.returncode != 3:
+            return False, "gitleaks failed: " + (r.stderr or r.stdout).strip()[-300:]
+        try:
+            found = [f"{x.get('File')}:{x.get('StartLine')} ({x.get('RuleID')})" for x in json.loads(r.stdout)]
+        except Exception:
+            found = ["see `gitleaks git -v`"]
+        return False, "gitleaks found: " + ", ".join(found[:10])
+    if mode == "gitleaks":
+        return False, "gitleaks is not installed and secret_scan is set to 'gitleaks'"
+    hits = _basic_scan(target)
+    if hits:
+        return False, "basic scan found (gitleaks not installed): " + ", ".join(hits[:10])
+    return True, "basic scan: nothing found (install gitleaks for a full scan)"
+
+
+def cmd_scan(a):
+    ok, msg = scan(a.range or "staged")
+    print(msg if ok else "BRAIN secret scan: " + msg + "\nremove the secret, or add `gitleaks:allow` "
+          "to the line if it's a false alarm.")
+    sys.exit(0 if ok else 1)
+
+
 def sync(pull_only=False):
     if not (BRAIN / ".git").exists():
         return "not a git repo; skipped"
@@ -486,10 +565,16 @@ def sync(pull_only=False):
         if not pull_only:
             git("add", "-A")
             if git("diff", "--cached", "--quiet").returncode != 0:
+                ok, msg = scan("staged")
+                if not ok:
+                    git("reset", "-q")  # unstage; files stay on disk for the user to fix
+                    raise RuntimeError(f"secret scan blocked the commit, nothing committed or pushed. {msg}")
                 ident = [] if git("config", "user.email").stdout.strip() else \
                     ["-c", "user.name=claude-brain", "-c", "user.email=claude-brain@localhost"]
                 where = "cloud" if REMOTE_SESSION else HOST
-                git(*ident, "commit", "-q", "-m", f"brain: sync from {where} {dt.datetime.now():%Y-%m-%d %H:%M}")
+                # --no-verify: the staged changes were just scanned, no need for the pre-commit hook to rerun it
+                git(*ident, "commit", "-q", "--no-verify", "-m",
+                    f"brain: sync from {where} {dt.datetime.now():%Y-%m-%d %H:%M}")
         c = cfg()
         remote, branch = c["remote"], c["branch"]
         if c["sync_push"] and remote in git("remote").stdout.split():
@@ -499,6 +584,12 @@ def sync(pull_only=False):
                 git("rebase", "--abort")
                 raise RuntimeError("pull failed: " + (p.stderr or p.stdout).strip()[:300])
             if not pull_only:
+                # commits made outside sync (by hand, or by an agent with no hook) get scanned here too
+                base = f"{remote}/{branch}"
+                rng = f"{base}..HEAD" if git("rev-parse", "--verify", "-q", base).returncode == 0 else "HEAD"
+                ok, msg = scan(rng)
+                if not ok:
+                    raise RuntimeError(f"secret scan blocked the push of {rng}. {msg}")
                 q = git("push", "-q", remote, f"HEAD:refs/heads/{branch}")
                 if q.returncode != 0:
                     raise RuntimeError("push failed: " + q.stderr.strip()[:300])
@@ -565,6 +656,8 @@ def hook_sessionstart(inp):
     c = cfg()
     src = inp.get("source") or "startup"
     proj = project_for(inp.get("cwd"))
+    if REMOTE_SESSION:
+        install_git_hook()  # .git/hooks isn't versioned, so a fresh cloud clone needs it each time
     if src == "startup" and c["pull_on_start"]:
         sync(pull_only=True)  # foreground so the checkpoint below is current (git timeout bounded)
     out = []
@@ -689,6 +782,27 @@ def write_block(path, block, marker_start=MARK_START, marker_end=MARK_END):
     path.write_text(text, encoding="utf-8")
 
 
+def install_git_hook(remove=False):
+    """pre-commit hook in the brain repo that runs the secret scan. Leaves a hook it didn't write alone."""
+    if not (BRAIN / ".git").exists():
+        return "not a git repo; skipped"
+    d = git("rev-parse", "--git-path", "hooks", timeout=10).stdout.strip() or ".git/hooks"
+    hook = (BRAIN / d if not os.path.isabs(d) else Path(d)) / "pre-commit"
+    ours = hook.exists() and HOOK_MARK in read_text(hook)
+    if remove:
+        if ours:
+            hook.unlink()
+        return "removed" if ours else "not ours; left alone"
+    if hook.exists() and not ours:
+        return f"{hook} already exists and isn't ours; left alone (add `brain.py scan` to it yourself)"
+    hook.parent.mkdir(parents=True, exist_ok=True)
+    hook.write_text(f"#!/bin/sh\n{HOOK_MARK} (written by brain.py install; delete to turn off)\n"
+                    f'exec "{Path(sys.executable).as_posix()}" "{Path(__file__).resolve().as_posix()}" scan\n',
+                    encoding="utf-8", newline="\n")
+    os.chmod(hook, 0o755)
+    return "pre-commit hook installed"
+
+
 def install_hooks(settings, remove=False):
     data = {}
     if settings.exists() and read_text(settings).strip():
@@ -731,6 +845,11 @@ def cmd_install(a):
     # 1. search index support
     con, fts = db()
     say("sqlite fts5: " + ("ok" if fts else "missing, using slower LIKE search"))
+
+    # 1b. secret scan: git pre-commit hook in the brain repo (sync scans on its own too)
+    say("secret scan: " + install_git_hook())
+    say("gitleaks: " + (shutil.which("gitleaks") or
+                        "not found, using the basic built-in scan. install gitleaks for a full scan (see README)"))
 
     # 2. global CLAUDE.md block (user's own content is preserved)
     cli = py_cmd()
@@ -815,6 +934,7 @@ def cmd_install(a):
 
 def cmd_uninstall(a):
     install_hooks(expand("~/.claude/settings.json"), remove=True)
+    install_git_hook(remove=True)
     print("hooks removed. Skills links and CLAUDE.md block left in place (delete manually if wanted).")
 
 
@@ -847,6 +967,9 @@ def main():
     s.add_argument("file")
     s.set_defaults(f=cmd_dedupe)
     sp.add_parser("prune").set_defaults(f=cmd_prune)
+    s = sp.add_parser("scan")
+    s.add_argument("--range", help="git range to scan, e.g. origin/main..HEAD (default: staged changes)")
+    s.set_defaults(f=cmd_scan)
     s = sp.add_parser("sync")
     s.add_argument("--pull-only", action="store_true")
     s.set_defaults(f=cmd_sync)

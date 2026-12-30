@@ -138,6 +138,28 @@ Then re-run the installer.
 - The brain syncs to GitHub. Never put secrets, credentials, or sensitive work data in it, including checkpoints, which quote your messages.
 - On a machine whose work must not leave it, set `"sync_push": false` in `.local/config.json`, or use a remote your employer approves.
 
+### secret scan
+
+three layers stop a token or password from reaching github.
+
+1. **sync.** before sync commits, it scans the staged changes. before it pushes, it scans every commit going out. if it finds something, nothing is committed or pushed. the files stay on disk, and the next session start shows `BRAIN: last sync failed (secret scan blocked ...)` with the file and line.
+2. **pre-commit hook.** the installer writes `.git/hooks/pre-commit` in the brain repo, so your own `git commit` gets the same scan. cloud sessions write it at session start. git doesn't version `.git/hooks`, so re-run the installer on each machine once.
+3. **github actions.** `.github/workflows/secret-scan.yml` runs gitleaks on every push and pull request, over full history.
+
+the scan uses [gitleaks](https://github.com/gitleaks/gitleaks) when it's on your PATH. without it, a basic built-in scan checks common token shapes (aws, github, anthropic, openai, slack, google, stripe, private keys, `password=...`). install gitleaks for the full rule set:
+
+```
+# windows: download gitleaks_<version>_windows_x64.zip from the releases page, put gitleaks.exe on your PATH
+# macos
+brew install gitleaks
+# any os with go
+go install github.com/zricethezav/gitleaks/v8@latest
+```
+
+check it with `python tools/brain.py scan`. a false alarm... add `gitleaks:allow` to that line. `"secret_scan": "gitleaks"` refuses to sync when gitleaks is missing. `"off"` turns the scan off.
+
+if a secret was already pushed, deleting it isn't enough. rotate the token first.
+
 ## Config
 
 Defaults are in `config.json`. Override them per machine in `.local/config.json`.
@@ -152,6 +174,7 @@ Defaults are in `config.json`. Override them per machine in `.local/config.json`
 | `sync_push` | true | commit and push brain changes |
 | `remote` / `branch` | `origin` / `main` | where sync pulls from and pushes to |
 | `cap_warn` | 0.8 | fraction of a file's cap that triggers a consolidate nudge |
+| `secret_scan` | `auto` | `auto`: gitleaks if installed, else basic scan. `gitleaks`: require gitleaks. `off`: no scan |
 
 Uninstall the hooks with `python tools/brain.py uninstall`.
 
