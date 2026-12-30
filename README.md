@@ -42,6 +42,7 @@ Windows-first; also macOS and Linux. Python standard library only; nothing to in
 ## Install
 
 1. Create your own **private** copy: **Use this template → Create a new repository → Private**. GitHub forks of public repos can't be made private, so use the template button rather than Fork.
+   Then, in your copy, set `"sync_push": true` in `config.json` and commit it. This template ships with sync off, so a session opened on the public repo can't push notes to it.
 2. Clone it, e.g. to `C:\Users\<you>\claude-brain`.
 3. **Windows:** double-click `install.cmd`. Running `.\install.ps1` directly fails on downloaded copies, because Windows blocks unsigned downloaded scripts. **macOS/Linux:** `./install.sh`.
 4. Restart Claude Code.
@@ -171,7 +172,7 @@ Defaults are in `config.json`. Override them per machine in `.local/config.json`
 | `inject_max_bytes` | 3000 | max checkpoint text injected after compaction or resume |
 | `startup_inject` | `pointer` | `full` injects the checkpoint on every startup |
 | `pull_on_start` | true | `git pull` the brain when a session starts |
-| `sync_push` | true | commit and push brain changes |
+| `sync_push` | false here, true in your copy | commit and push brain changes |
 | `remote` / `branch` | `origin` / `main` | where sync pulls from and pushes to |
 | `cap_warn` | 0.8 | fraction of a file's cap that triggers a consolidate nudge |
 | `secret_scan` | `auto` | `auto`: gitleaks if installed, else basic scan. `gitleaks`: require gitleaks. `off`: no scan |
