@@ -8,5 +8,6 @@
   "pull_on_start": true,
   "sync_push": false,
   "cap_warn": 0.8,
-  "secret_scan": "auto"
+  "secret_scan": "auto",
+  "public_repo": "tomziebro/claude-brain"
 }

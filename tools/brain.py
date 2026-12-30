@@ -8,10 +8,9 @@
   brain.py checkpoint new|show|list [--project P] [--kind manual|auto]
   brain.py projects | stats | dedupe FILE | prune | sync [--pull-only]
   brain.py scan [--range A..B]     secret scan of staged changes (or commits); exit 1 if found
-  brain.py role                    print private or public (from BRAIN_ROLE; missing counts as public)
+  brain.py role                    print private or public (BRAIN_ROLE, and whether a remote is the public repo)
   brain.py terms init|check|where  the local private-terms list the public side blocks
   brain.py scan-private [--range R | --tree]   private-terms scan (public repo, CI)
-  brain.py export-public --to DIR  copy public-allowlist.txt files into the public repo, scanned first
   brain.py githook                 (re)write the git pre-commit and pre-push hooks
   brain.py hook precompact|sessionstart|sessionend|userprompt   (called by Claude Code)
 """
@@ -36,9 +35,6 @@ MARK_START, MARK_END = "<!-- brain:start -->", "<!-- brain:end -->"
 PROJECT_MARK = "<!-- brain:project -->"
 HOOK_MARK = "# brain:secret-scan"
 ROLE_FILE = "BRAIN_ROLE"  # one word: private or public. missing or anything else counts as public.
-# never exported to the public repo, whatever public-allowlist.txt says
-EXPORT_NEVER = ["BRAIN_ROLE", "core/*", "projects/*", "checkpoints/*", "repos.txt", "repos.local.txt",
-                ".local/*", "*private-terms*", "public-allowlist.txt", "config.json"]
 DEFAULTS = {
     "transcripts_dir": "~/.claude/projects",
     "nudge_every": 15,
@@ -51,7 +47,7 @@ DEFAULTS = {
     "cap_warn": 0.8,
     "secret_scan": "auto",
     "private_terms": "~/.config/brain/private-terms.txt",  # local only, never in a repo
-    "public_repo": "",  # e.g. you/claude-brain: the private brain refuses to push there
+    "public_repo": "",  # owner/name of the public repo. a clone of it is always public; a private brain won't use it
     "remote": "origin",
     "branch": "main",
 }
@@ -508,13 +504,26 @@ def role_raw(root=BRAIN):
         return ""
 
 
-def role(root=BRAIN):
-    """private only when BRAIN_ROLE says so. anything else is treated as the public repo: fail closed."""
-    return "private" if role_raw(root) == "private" else "public"
+def public_remotes():
+    """remotes whose fetch or push url is the public repo named in config (public_repo)."""
+    pub = cfg().get("public_repo") or ""
+    if not pub:
+        return []
+    out = set()
+    for line in git("remote", "-v", timeout=10).stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and norm_repo(parts[1]).endswith("/" + norm_repo(pub)):
+            out.add(parts[0])
+    return sorted(out)
 
 
-PUBLIC_MSG = ("this is the public brain repo (BRAIN_ROLE isn't 'private'), so nothing is saved here. "
-              "save to the private brain, then run `brain.py export-public` there. "
+def role():
+    """private only when BRAIN_ROLE says so and no remote is the public repo. anything else is public: fail closed.
+    so a private brain copied over a clone of the public repo still counts as public."""
+    return "private" if role_raw() == "private" and not public_remotes() else "public"
+
+
+PUBLIC_MSG = ("this is the public brain repo, so nothing is saved here. save to the private brain instead. "
               "your own copy of the template? put the word private in its BRAIN_ROLE file.")
 
 TERMS_TEMPLATE = """# private terms: words that must never reach the public brain repo.
@@ -623,30 +632,18 @@ def private_scan(target="staged", root=BRAIN):
     return True, "private terms: none found"
 
 
-def stamp_path(root):
-    d = git_at(root, "rev-parse", "--git-path", "brain-export-tree", timeout=10).stdout.strip()
-    return Path(d) if os.path.isabs(d) else Path(root) / d
-
-
-def export_stamp_ok(root=BRAIN):
-    """the public repo only takes commits that match the last export-public. BRAIN_ALLOW_MANUAL=1 overrides once."""
-    if os.environ.get("BRAIN_ALLOW_MANUAL") == "1":
-        return True
-    st = stamp_path(root)
-    tree = git_at(root, "write-tree").stdout.strip()
-    return st.exists() and tree and read_text(st).strip() == tree
-
-
 def public_checks(target="staged"):
-    """extra checks when this repo is the public one: private terms, and (on commit) export-only."""
-    ok, msg = private_scan(target)
-    if not ok:
-        return False, msg
-    if target == "staged" and not export_stamp_ok():
-        return False, ("the public repo only takes changes from export-public. change the private brain and run "
-                       "`brain.py export-public --to <this repo>` there. to commit by hand once: "
-                       "BRAIN_ALLOW_MANUAL=1 git commit ...")
-    return True, msg
+    """extra check when this repo is the public one: no private terms."""
+    return private_scan(target)
+
+
+def public_remote_msg():
+    pr = public_remotes()
+    if role_raw() == "private" and pr:
+        return (f"this is the private brain, but remote {', '.join(pr)} points at the public repo "
+                f"{cfg()['public_repo']}. nothing is committed, pulled or pushed until you remove it "
+                f"(git remote remove {pr[0]}).")
+    return ""
 
 
 def norm_repo(u):
@@ -717,6 +714,10 @@ def scan(target="staged"):
 
 def cmd_scan(a):
     target = a.range or "staged"
+    bad = public_remote_msg()
+    if bad:
+        print("BRAIN: " + bad)
+        sys.exit(1)
     if role() == "public":
         ok, msg = public_checks(target)
         if not ok:
@@ -737,9 +738,12 @@ def cmd_scan_private(a):
 def cmd_prepush(a):
     """git pre-push hook. args: remote name, url. stdin: <local ref> <local sha> <remote ref> <remote sha>."""
     pub = cfg().get("public_repo") or ""
-    if role() == "private" and pub and norm_repo(a.url or "").endswith("/" + norm_repo(pub)):
-        print(f"BRAIN: refusing to push the private brain to the public repo {pub}. "
-              "use `brain.py export-public` to send files there.")
+    if role_raw() == "private" and pub and norm_repo(a.url or "").endswith("/" + norm_repo(pub)):
+        print(f"BRAIN: refusing to push the private brain to the public repo {pub}. nothing private goes there.")
+        sys.exit(1)
+    bad = public_remote_msg()
+    if bad:
+        print("BRAIN: " + bad)
         sys.exit(1)
     zero = "0" * 40
     for line in sys.stdin.read().splitlines():
@@ -758,6 +762,9 @@ def cmd_prepush(a):
 
 def cmd_role(a):
     print(role())
+    bad = public_remote_msg()
+    if bad:
+        print(bad)
 
 
 def cmd_terms(a):
@@ -787,73 +794,6 @@ def cmd_terms(a):
         print(f"{p}: {len(pats)} terms, {len(skips)} skipped paths")
 
 
-def cmd_export_public(a):
-    """one-way copy: tracked files that match public-allowlist.txt go to the public repo, scanned first.
-    leaves the changes staged there for you to review and commit. never commits or pushes."""
-    die = lambda m: (print("BRAIN export-public: " + m), sys.exit(1))
-    if role() != "private":
-        die("run this from the private brain (its BRAIN_ROLE must say private).")
-    dst = Path(expand(a.to)).resolve()
-    if dst == BRAIN.resolve():
-        die("the target is this repo.")
-    if not (dst / ".git").exists():
-        die(f"{dst} isn't a git repo.")
-    if role_raw(dst) != "public":
-        die(f"{dst}/BRAIN_ROLE doesn't say public, so it could be a private copy. refusing.")
-    if git_at(dst, "status", "--porcelain").stdout.strip():
-        die(f"{dst} has uncommitted changes. commit or stash them first.")
-    try:
-        pats, _ = load_terms()
-    except Exception as e:
-        die(str(e))
-    al = BRAIN / "public-allowlist.txt"
-    if not al.exists():
-        die("public-allowlist.txt is missing.")
-    allow = [l.strip() for l in read_text(al).splitlines() if l.strip() and not l.strip().startswith("#")]
-    files = sorted(f for f in git("ls-files", "-z").stdout.split("\0")
-                   if f and any(fnmatch.fnmatch(f, g) for g in allow)
-                   and not any(fnmatch.fnmatch(f, x) for x in EXPORT_NEVER))
-    hits = []
-    for f in files:
-        text = (BRAIN / f).read_text(encoding="utf-8", errors="ignore")
-        hits += term_hits(f, pats, f + " (file name)") + term_hits(text, pats, f)
-        for i, line in enumerate(text.splitlines(), 1):
-            if "gitleaks:allow" not in line:
-                hits += [f"{f}:{i} ({n})" for n, rx in BASIC_RULES if rx.search(line)][:1]
-    if hits:
-        die("nothing copied. found: " + ", ".join(hits[:15]))
-    changed = []
-    for f in files:
-        src, out = BRAIN / f, dst / f
-        if out.exists() and out.read_bytes() == src.read_bytes():
-            continue
-        out.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(src, out)
-        changed.append(f)
-    if not changed:
-        print(f"{dst} already matches ({len(files)} files checked).")
-        return
-    git_at(dst, "add", "--", *changed)
-    gl = shutil.which("gitleaks")
-    if gl and str(cfg()["secret_scan"]).lower() != "off":
-        r = subprocess.run([gl, "git", "--no-banner", "--redact", "--pre-commit", "--staged", str(dst)],
-                           capture_output=True, text=True, timeout=180)
-        if r.returncode != 0:
-            git_at(dst, "reset", "-q", "--hard")
-            git_at(dst, "clean", "-fdq")
-            die("gitleaks flagged the export; the public repo was put back. run `gitleaks git --staged -v`.")
-    st = stamp_path(dst)
-    st.write_text(git_at(dst, "write-tree").stdout.strip() + "\n", encoding="utf-8")
-    hk = dst / "tools" / "brain.py"
-    if hk.exists():
-        subprocess.run([sys.executable, str(hk), "githook"], capture_output=True, text=True)
-    print(f"exported {len(changed)} of {len(files)} files to {dst}, staged:")
-    for f in changed:
-        print("  " + f)
-    print(f"review with `git -C {dst} diff --cached`, then commit and push from there. "
-          "removed files aren't deleted there; remove them by hand with BRAIN_ALLOW_MANUAL=1.")
-
-
 def cmd_githook(a):
     print(install_git_hook())
 
@@ -861,6 +801,9 @@ def cmd_githook(a):
 def sync(pull_only=False):
     if not (BRAIN / ".git").exists():
         return "not a git repo; skipped"
+    bad = public_remote_msg()
+    if bad:
+        return "sync refused: " + bad
     if role() == "public" and not pull_only:
         return "public repo: nothing saved or pushed. " + PUBLIC_MSG
     LOCAL.mkdir(exist_ok=True)
@@ -889,10 +832,6 @@ def sync(pull_only=False):
                     f"brain: sync from {where} {dt.datetime.now():%Y-%m-%d %H:%M}")
         c = cfg()
         remote, branch = c["remote"], c["branch"]
-        pub = c.get("public_repo") or ""
-        url = git("remote", "get-url", remote).stdout if remote in git("remote").stdout.split() else ""
-        if pub and url and norm_repo(url).endswith("/" + norm_repo(pub)):
-            raise RuntimeError(f"remote {remote} points at the public repo {pub}. refusing to pull or push.")
         if c["sync_push"] and remote in git("remote").stdout.split():
             # Explicit remote/branch so it also works from a cloud session sitting on a claude/... branch.
             p = git("pull", "-q", "--rebase", "--autostash", remote, branch, timeout=15 if pull_only else 60)
@@ -981,6 +920,8 @@ def hook_sessionstart(inp):
     if src == "startup" and c["pull_on_start"]:
         sync(pull_only=True)  # foreground so the checkpoint below is current (git timeout bounded)
     out = []
+    if public_remote_msg():
+        out.append("BRAIN: " + public_remote_msg() + " Tell the user.")
     err = LOCAL / "sync_error.txt"
     if err.exists():
         out.append(f"BRAIN: last sync failed ({read_text(err).strip()[:200]}). Tell the user; fix with `brain.py sync`.")
@@ -1109,8 +1050,8 @@ def write_block(path, block, marker_start=MARK_START, marker_end=MARK_END):
 
 
 def install_git_hook(remove=False):
-    """pre-commit and pre-push hooks in the brain repo: secret scan, plus the private-terms and export-only
-    checks when BRAIN_ROLE is public. Leaves a hook it didn't write alone."""
+    """pre-commit and pre-push hooks in the brain repo: secret scan, plus the private-terms check in the
+    public repo, and the public-remote check in the private one. Leaves a hook it didn't write alone."""
     if not (BRAIN / ".git").exists():
         return "not a git repo; skipped"
     d = git("rev-parse", "--git-path", "hooks", timeout=10).stdout.strip() or ".git/hooks"
@@ -1187,6 +1128,8 @@ def cmd_install(a):
 
     if role() == "public":
         say("NOTE: " + PUBLIC_MSG)
+    if public_remote_msg():
+        say("WARNING: " + public_remote_msg())
 
     # 1b. secret scan: git pre-commit hook in the brain repo (sync scans on its own too)
     say("secret scan: " + install_git_hook())
@@ -1343,9 +1286,6 @@ def main():
     s = sp.add_parser("terms")
     s.add_argument("action", choices=["init", "check", "where"])
     s.set_defaults(f=cmd_terms)
-    s = sp.add_parser("export-public")
-    s.add_argument("--to", required=True, help="path to your clone of the public repo")
-    s.set_defaults(f=cmd_export_public)
     sp.add_parser("githook").set_defaults(f=cmd_githook)
     s = sp.add_parser("sync")
     s.add_argument("--pull-only", action="store_true")
