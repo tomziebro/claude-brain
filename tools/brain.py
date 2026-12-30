@@ -7,13 +7,20 @@
   brain.py context ID [-k 3]       messages around a search hit
   brain.py checkpoint new|show|list [--project P] [--kind manual|auto]
   brain.py projects | stats | dedupe FILE | prune | sync [--pull-only]
+  brain.py scan [--range A..B]     secret scan of staged changes (or commits); exit 1 if found
+  brain.py role                    print private or public (BRAIN_ROLE, and whether a remote is the public repo)
+  brain.py terms init|check|where  the local private-terms list the public side blocks
+  brain.py scan-private [--range R | --tree]   private-terms scan (public repo, CI)
+  brain.py githook                 (re)write the git pre-commit and pre-push hooks
   brain.py hook precompact|sessionstart|sessionend|userprompt   (called by Claude Code)
 """
 import argparse
 import datetime as dt
+import fnmatch
 import json
 import os
 import re
+import shutil
 import socket
 import sqlite3
 import subprocess
@@ -26,6 +33,8 @@ LOCAL = BRAIN / ".local"
 HOST = re.sub(r"[^A-Za-z0-9-]+", "-", socket.gethostname()).strip("-").lower() or "host"
 MARK_START, MARK_END = "<!-- brain:start -->", "<!-- brain:end -->"
 PROJECT_MARK = "<!-- brain:project -->"
+HOOK_MARK = "# brain:secret-scan"
+ROLE_FILE = "BRAIN_ROLE"  # one word: private or public. missing or anything else counts as public.
 DEFAULTS = {
     "transcripts_dir": "~/.claude/projects",
     "nudge_every": 15,
@@ -36,6 +45,9 @@ DEFAULTS = {
     "pull_on_start": True,
     "sync_push": True,
     "cap_warn": 0.8,
+    "secret_scan": "auto",
+    "private_terms": "~/.config/brain/private-terms.txt",  # local only, never in a repo
+    "public_repo": "",  # owner/name of the public repo. a clone of it is always public; a private brain won't use it
     "remote": "origin",
     "branch": "main",
 }
@@ -257,7 +269,7 @@ def cmd_search(a):
 def search_notes(toks, project, limit):
     """Plain-text search of the synced markdown, so recall works on any machine or in the cloud."""
     toks = [t.lower() for t in toks]
-    dirs = ["checkpoints", "projects", "topics", "core"]
+    dirs = ["checkpoints", "projects", ".claude/rules", ".claude/skills", "topics", "core"]
     if project:
         dirs = [f"checkpoints/{slug(project)}", f"projects/{slug(project)}"]
     hits = []
@@ -368,6 +380,9 @@ def build_auto(transcript, session, proj):
 
 def cmd_checkpoint(a):
     proj = a.project or project_for()
+    if a.action == "new" and role() == "public":
+        print("BRAIN: " + PUBLIC_MSG)
+        sys.exit(1)
     if a.action == "new":
         prune(proj, int(cfg()["checkpoint_keep"]))
         print(new_ckpt_path(proj, a.kind).as_posix())
@@ -413,6 +428,8 @@ def cap_of(p):
 
 def brain_files():
     fs = list((BRAIN / "core").glob("*.md")) + list((BRAIN / "topics").glob("*.md"))
+    fs += list((BRAIN / ".claude" / "rules").glob("*.md"))
+    fs += [p for p in (BRAIN / ".claude" / "skills").glob("*/SKILL.md") if cap_of(p)]  # only capped topic skills
     fs += [p for p in (BRAIN / "projects").glob("*/AGENTS.md") if p.parent.name != "_template"]
     return sorted(fs)
 
@@ -424,7 +441,10 @@ def over_cap():
 
 def cmd_stats(a):
     warn = float(cfg()["cap_warn"])
-    always = (BRAIN / "CLAUDE.md").stat().st_size + sum(p.stat().st_size for p in (BRAIN / "core").glob("*.md"))
+    # the router plus every file it imports with @path (what loads in every session)
+    router = BRAIN / "CLAUDE.md"
+    imports = [BRAIN / l[1:].strip() for l in read_text(router).splitlines() if l.startswith("@")]
+    always = router.stat().st_size + sum(p.stat().st_size for p in imports if p.exists())
     print(f"always-loaded: {always} B (~{always // 4} tokens)")
     for p in brain_files():
         size, cap = p.stat().st_size, cap_of(p)
@@ -440,6 +460,9 @@ def cmd_stats(a):
 
 
 def cmd_dedupe(a):
+    if role() == "public":
+        print("BRAIN: " + PUBLIC_MSG)
+        sys.exit(1)
     p = Path(a.file)
     if not p.is_absolute():
         p = BRAIN / p
@@ -463,15 +486,326 @@ def cmd_prune(a):
 
 
 # ---------------------------------------------------------------- git sync
-def git(*args, timeout=60):
+def git_at(root, *args, timeout=60):
     env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
-    return subprocess.run(["git", "-C", str(BRAIN)] + list(args), capture_output=True, text=True,
+    return subprocess.run(["git", "-C", str(root)] + list(args), capture_output=True, text=True,
                           timeout=timeout, env=env)
+
+
+def git(*args, timeout=60):
+    return git_at(BRAIN, *args, timeout=timeout)
+
+
+# ---------------------------------------------------------------- private / public
+def role_raw(root=BRAIN):
+    try:
+        return (Path(root) / ROLE_FILE).read_text(encoding="utf-8").strip().lower()
+    except OSError:
+        return ""
+
+
+def public_remotes():
+    """remotes whose fetch or push url is the public repo named in config (public_repo)."""
+    pub = cfg().get("public_repo") or ""
+    if not pub:
+        return []
+    out = set()
+    for line in git("remote", "-v", timeout=10).stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and norm_repo(parts[1]).endswith("/" + norm_repo(pub)):
+            out.add(parts[0])
+    return sorted(out)
+
+
+def role():
+    """private only when BRAIN_ROLE says so and no remote is the public repo. anything else is public: fail closed.
+    so a private brain copied over a clone of the public repo still counts as public."""
+    return "private" if role_raw() == "private" and not public_remotes() else "public"
+
+
+PUBLIC_MSG = ("this is the public brain repo, so nothing is saved here. save to the private brain instead. "
+              "your own copy of the template? put the word private in its BRAIN_ROLE file.")
+
+TERMS_TEMPLATE = """# private terms: words that must never reach the public brain repo.
+# local file, never commit it. one per line, case-insensitive, whole words. a space also matches - _ . or none.
+# re:<regex> for a pattern. skip:<path glob> to leave a public file out (e.g. skip: LICENSE).
+# examples (replace these):
+# Jane Example
+# Acme Widgets LLC
+# re:\\b555-01\\d\\d\\b
+"""
+
+
+def terms_path():
+    return Path(os.environ.get("BRAIN_PRIVATE_TERMS") or expand(cfg()["private_terms"]))
+
+
+def load_terms():
+    """(patterns, skip globs). raises when the list is missing or empty, so the public side fails closed."""
+    p = terms_path()
+    if not p.exists():
+        raise RuntimeError(f"private terms list not found at {p}. run `brain.py terms init`, add your terms, retry.")
+    pats, skips = [], []
+    for line in read_text(p).splitlines():
+        t = line.strip()
+        if not t or t.startswith("#"):
+            continue
+        if t.lower().startswith("skip:"):
+            skips.append(t[5:].strip())
+        elif t.lower().startswith("re:"):
+            pats.append(re.compile(t[3:].strip(), re.I))
+        else:
+            # spaces also match -, _, . or nothing, so "jane doe" catches jane-doe.md and JaneDoe
+            body = r"[\s_.\-]*".join(re.escape(w) for w in t.split())
+            pats.append(re.compile(r"(?<![A-Za-z0-9])" + body + r"(?![A-Za-z0-9])", re.I))
+    if not pats:
+        raise RuntimeError(f"private terms list {p} has no terms yet. add your name, family, employer, "
+                           "companies, address and emails.")
+    return pats, skips
+
+
+def term_hits(text, pats, label):
+    """file:line (private term #n). never prints the term itself: ci logs on a public repo are public."""
+    hits = []
+    for i, line in enumerate(text.splitlines(), 1):
+        for n, rx in enumerate(pats, 1):
+            if rx.search(line):
+                hits.append(f"{label}:{i} (private term #{n})")
+                break
+    return hits
+
+
+def added_lines(diff):
+    """(file, line number, text) for every added line in a -U0 diff."""
+    f, ln = "?", 0
+    for line in diff.splitlines():
+        if line.startswith("+++ "):
+            f = line[6:] if line.startswith("+++ b/") else line[4:]
+        elif line.startswith("@@"):
+            m = re.search(r"\+(\d+)", line)
+            ln = int(m.group(1)) - 1 if m else 0
+        elif line.startswith("+"):
+            ln += 1
+            yield f, ln, line[1:]
+
+
+def private_scan(target="staged", root=BRAIN):
+    """private-terms scan. target: 'staged', 'tree' (every tracked file) or a git range. returns (ok, msg)."""
+    try:
+        pats, skips = load_terms()
+    except Exception as e:
+        return False, str(e)
+    skip = lambda f: any(fnmatch.fnmatch(f, g) for g in skips)
+    hits = []
+    if target == "tree":
+        for f in git_at(root, "ls-files", "-z").stdout.split("\0"):
+            if not f or skip(f):
+                continue
+            hits += term_hits(f, pats, f + " (file name)")
+            try:
+                hits += term_hits((Path(root) / f).read_text(encoding="utf-8", errors="ignore"), pats, f)
+            except OSError:
+                pass
+    else:
+        if target == "staged":
+            diff = git_at(root, "diff", "--cached", "-U0", "--no-color").stdout
+        else:
+            diff = git_at(root, "log", "-p", "-U0", "--no-color", "--format=", *target.split()).stdout
+            for n, msg in enumerate(git_at(root, "log", "--format=%B%x00", *target.split()).stdout.split("\0")):
+                hits += term_hits(msg, pats, f"commit message {n + 1}")
+        if target == "staged":
+            names = git_at(root, "diff", "--cached", "--name-only", "--diff-filter=ACR", "-z").stdout
+        else:
+            names = git_at(root, "log", "--name-only", "--diff-filter=ACR", "--format=", "-z",
+                           *target.split()).stdout
+        for f in sorted(set(n.strip() for n in names.split("\0") if n.strip())):
+            if skip(f):
+                continue
+            hits += term_hits(f, pats, f + " (file name)")
+            if fnmatch.fnmatch(f.lower(), "*private-terms*"):
+                hits.append(f"{f} (the private terms list itself)")
+        for f, ln, text in added_lines(diff):
+            if not skip(f):
+                hits += [h.replace(":1 (", f":{ln} (", 1) for h in term_hits(text, pats, f)]
+    if hits:
+        return False, "private terms found: " + ", ".join(hits[:15])
+    return True, "private terms: none found"
+
+
+def public_checks(target="staged"):
+    """extra check when this repo is the public one: no private terms."""
+    return private_scan(target)
+
+
+def public_remote_msg():
+    pr = public_remotes()
+    if role_raw() == "private" and pr:
+        return (f"this is the private brain, but remote {', '.join(pr)} points at the public repo "
+                f"{cfg()['public_repo']}. nothing is committed, pulled or pushed until you remove it "
+                f"(git remote remove {pr[0]}).")
+    return ""
+
+
+def norm_repo(u):
+    u = u.strip().lower().replace(":", "/").rstrip("/")
+    return u[:-4] if u.endswith(".git") else u
+
+
+# ---------------------------------------------------------------- secret scan
+# used only when gitleaks isn't installed. high-confidence token shapes, so false alarms stay rare.
+BASIC_RULES = [
+    ("private-key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY")),
+    ("aws-access-key", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
+    ("github-token", re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{60,})")),
+    ("anthropic-key", re.compile(r"\bsk-ant-[A-Za-z0-9_-]{20,}")),
+    ("openai-key", re.compile(r"\bsk-(?:proj-)?[A-Za-z0-9_-]{32,}")),
+    ("slack-token", re.compile(r"\bxox[abposr]-[A-Za-z0-9-]{10,}")),
+    ("google-api-key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}")),
+    ("stripe-key", re.compile(r"\b[rs]k_live_[0-9A-Za-z]{20,}")),
+    ("password-assignment", re.compile(r"(?i)\b(?:password|passwd|pwd|secret|api[_-]?key|token)\b\s*[:=]\s*['\"]?[^\s'\"<>]{8,}")),
+]
+
+
+def _basic_scan(target):
+    """Scan added lines of the staged diff (target 'staged') or of a commit range."""
+    if target == "staged":
+        out = git("diff", "--cached", "-U0", "--no-color", timeout=60).stdout
+    else:
+        out = git("log", "-p", "-U0", "--no-color", "--format=", *target.split(), timeout=60).stdout
+    hits = []
+    for f, ln, line in added_lines(out):
+        if "gitleaks:allow" in line:
+            continue
+        for name, rx in BASIC_RULES:
+            if rx.search(line):
+                hits.append(f"{f}:{ln} ({name})")
+                break
+    return hits
+
+
+def scan(target="staged"):
+    """Secret scan before a commit or push. target: 'staged' or a git range like origin/main..HEAD.
+    Returns (ok, message). Uses gitleaks when installed, else a basic built-in scan."""
+    mode = str(cfg()["secret_scan"]).lower()
+    if mode == "off":
+        return True, "secret scan off"
+    gl = shutil.which("gitleaks")
+    if gl:
+        args = [gl, "git", "--no-banner", "--redact", "--exit-code", "3",
+                "--report-format", "json", "--report-path", "-"]
+        args += ["--pre-commit", "--staged"] if target == "staged" else ["--log-opts", target]
+        r = subprocess.run(args + [str(BRAIN)], capture_output=True, text=True, timeout=180)
+        if r.returncode == 0:
+            return True, "gitleaks: no leaks"
+        if r.returncode != 3:
+            return False, "gitleaks failed: " + (r.stderr or r.stdout).strip()[-300:]
+        try:
+            found = [f"{x.get('File')}:{x.get('StartLine')} ({x.get('RuleID')})" for x in json.loads(r.stdout)]
+        except Exception:
+            found = ["see `gitleaks git -v`"]
+        return False, "gitleaks found: " + ", ".join(found[:10])
+    if mode == "gitleaks":
+        return False, "gitleaks is not installed and secret_scan is set to 'gitleaks'"
+    hits = _basic_scan(target)
+    if hits:
+        return False, "basic scan found (gitleaks not installed): " + ", ".join(hits[:10])
+    return True, "basic scan: nothing found (install gitleaks for a full scan)"
+
+
+def cmd_scan(a):
+    target = a.range or "staged"
+    bad = public_remote_msg()
+    if bad:
+        print("BRAIN: " + bad)
+        sys.exit(1)
+    if role() == "public":
+        ok, msg = public_checks(target)
+        if not ok:
+            print("BRAIN public repo check: " + msg)
+            sys.exit(1)
+    ok, msg = scan(target)
+    print(msg if ok else "BRAIN secret scan: " + msg + "\nremove the secret, or add `gitleaks:allow` "
+          "to the line if it's a false alarm.")
+    sys.exit(0 if ok else 1)
+
+
+def cmd_scan_private(a):
+    ok, msg = private_scan("tree" if a.tree else (a.range or "staged"))
+    print(msg)
+    sys.exit(0 if ok else 1)
+
+
+def cmd_prepush(a):
+    """git pre-push hook. args: remote name, url. stdin: <local ref> <local sha> <remote ref> <remote sha>."""
+    pub = cfg().get("public_repo") or ""
+    if role_raw() == "private" and pub and norm_repo(a.url or "").endswith("/" + norm_repo(pub)):
+        print(f"BRAIN: refusing to push the private brain to the public repo {pub}. nothing private goes there.")
+        sys.exit(1)
+    bad = public_remote_msg()
+    if bad:
+        print("BRAIN: " + bad)
+        sys.exit(1)
+    zero = "0" * 40
+    for line in sys.stdin.read().splitlines():
+        parts = line.split()
+        if len(parts) < 4 or parts[1].strip("0") == "":
+            continue  # malformed, or a branch delete
+        local, remote = parts[1], parts[3]
+        rng = f"{remote}..{local}" if remote.strip("0") and remote != zero else f"{local} --not --remotes"
+        for check in ((public_checks,) if role() == "public" else ()) + (scan,):
+            ok, msg = check(rng)
+            if not ok:
+                print(f"BRAIN pre-push blocked {parts[0]}: {msg}")
+                sys.exit(1)
+    sys.exit(0)
+
+
+def cmd_role(a):
+    print(role())
+    bad = public_remote_msg()
+    if bad:
+        print(bad)
+
+
+def cmd_terms(a):
+    p = terms_path()
+    if a.action == "where":
+        print(p)
+    elif a.action == "init":
+        if p.exists():
+            print(f"{p} already exists")
+            return
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(TERMS_TEMPLATE, encoding="utf-8")
+        try:
+            os.chmod(p, 0o600)
+        except OSError:
+            pass
+        print(f"wrote {p}. add one term per line: your name, family, employer, companies, address, emails.")
+    else:
+        try:
+            pats, skips = load_terms()
+        except Exception as e:
+            print(e)
+            sys.exit(1)
+        inside = git_at(p.parent, "rev-parse", "--show-toplevel", timeout=10)
+        if inside.returncode == 0 and git_at(p.parent, "check-ignore", "-q", str(p)).returncode != 0:
+            print(f"warning: {p} is inside the git repo {inside.stdout.strip()} and not ignored. move it out.")
+        print(f"{p}: {len(pats)} terms, {len(skips)} skipped paths")
+
+
+def cmd_githook(a):
+    print(install_git_hook())
 
 
 def sync(pull_only=False):
     if not (BRAIN / ".git").exists():
         return "not a git repo; skipped"
+    bad = public_remote_msg()
+    if bad:
+        return "sync refused: " + bad
+    if role() == "public" and not pull_only:
+        return "public repo: nothing saved or pushed. " + PUBLIC_MSG
     LOCAL.mkdir(exist_ok=True)
     lock, err = LOCAL / "sync.lock", LOCAL / "sync_error.txt"
     try:
@@ -486,10 +820,16 @@ def sync(pull_only=False):
         if not pull_only:
             git("add", "-A")
             if git("diff", "--cached", "--quiet").returncode != 0:
+                ok, msg = scan("staged")
+                if not ok:
+                    git("reset", "-q")  # unstage; files stay on disk for the user to fix
+                    raise RuntimeError(f"secret scan blocked the commit, nothing committed or pushed. {msg}")
                 ident = [] if git("config", "user.email").stdout.strip() else \
                     ["-c", "user.name=claude-brain", "-c", "user.email=claude-brain@localhost"]
                 where = "cloud" if REMOTE_SESSION else HOST
-                git(*ident, "commit", "-q", "-m", f"brain: sync from {where} {dt.datetime.now():%Y-%m-%d %H:%M}")
+                # --no-verify: the staged changes were just scanned, no need for the pre-commit hook to rerun it
+                git(*ident, "commit", "-q", "--no-verify", "-m",
+                    f"brain: sync from {where} {dt.datetime.now():%Y-%m-%d %H:%M}")
         c = cfg()
         remote, branch = c["remote"], c["branch"]
         if c["sync_push"] and remote in git("remote").stdout.split():
@@ -499,6 +839,12 @@ def sync(pull_only=False):
                 git("rebase", "--abort")
                 raise RuntimeError("pull failed: " + (p.stderr or p.stdout).strip()[:300])
             if not pull_only:
+                # commits made outside sync (by hand, or by an agent with no hook) get scanned here too
+                base = f"{remote}/{branch}"
+                rng = f"{base}..HEAD" if git("rev-parse", "--verify", "-q", base).returncode == 0 else "HEAD"
+                ok, msg = scan(rng)
+                if not ok:
+                    raise RuntimeError(f"secret scan blocked the push of {rng}. {msg}")
                 q = git("push", "-q", remote, f"HEAD:refs/heads/{branch}")
                 if q.returncode != 0:
                     raise RuntimeError("push failed: " + q.stderr.strip()[:300])
@@ -537,6 +883,7 @@ COMPACT_RULES = """BRAIN COMPACTION INSTRUCTIONS. In the summary, preserve:
 - Exact identifiers: file paths, names, commands, versions, numbers, URLs, IDs.
 - What failed and why, so it is not retried.
 - Open threads, pending questions, and the immediate next step.
+- Under a heading "To save", every lesson worth keeping past this session, so /save-state can file it after compaction.
 Drop: raw tool output, file contents, dead-end exploration (keep only its conclusion)."""
 
 
@@ -544,6 +891,9 @@ def hook_precompact(inp):
     proj = project_for(inp.get("cwd"))
     tp, sid = inp.get("transcript_path"), inp.get("session_id") or ""
     lines = [COMPACT_RULES]
+    if role() == "public":
+        lines.append("BRAIN: " + PUBLIC_MSG + " No safety-net checkpoint was written.")
+        tp = None
     if tp and os.path.exists(tp):
         try:
             con, _ = db()
@@ -565,12 +915,22 @@ def hook_sessionstart(inp):
     c = cfg()
     src = inp.get("source") or "startup"
     proj = project_for(inp.get("cwd"))
+    if REMOTE_SESSION:
+        install_git_hook()  # .git/hooks isn't versioned, so a fresh cloud clone needs it each time
     if src == "startup" and c["pull_on_start"]:
         sync(pull_only=True)  # foreground so the checkpoint below is current (git timeout bounded)
     out = []
+    if public_remote_msg():
+        out.append("BRAIN: " + public_remote_msg() + " Tell the user.")
     err = LOCAL / "sync_error.txt"
     if err.exists():
         out.append(f"BRAIN: last sync failed ({read_text(err).strip()[:200]}). Tell the user; fix with `brain.py sync`.")
+    if role() == "public":
+        out.append("BRAIN: " + PUBLIC_MSG)
+    elif src == "compact":
+        # a hook can't run a skill itself, so ask for it as the first thing after compaction
+        out.append("BRAIN: compaction just happened. Before anything else, run /save-state: file the summary's "
+                   "\"To save\" items in the project's AGENTS.md or the topic files.")
     if src in ("compact", "resume") or (src == "startup" and c["startup_inject"] == "full"):
         t = latest_ckpt_text(proj, int(c["inject_max_bytes"]))
         if t:
@@ -615,7 +975,7 @@ def hook_userprompt(inp):
     LOCAL.mkdir(exist_ok=True)
     sf.write_text(json.dumps(st), encoding="utf-8")
     if st[sid] % n == 0:
-        print("BRAIN nudge: if anything important was decided or learned since the last checkpoint, "
+        print("BRAIN nudge: if anything important was decided or learned since the last /save-state or checkpoint, "
               "run /checkpoint (and /remember for durable facts) before continuing. If nothing, ignore this.")
 
 
@@ -689,6 +1049,34 @@ def write_block(path, block, marker_start=MARK_START, marker_end=MARK_END):
     path.write_text(text, encoding="utf-8")
 
 
+def install_git_hook(remove=False):
+    """pre-commit and pre-push hooks in the brain repo: secret scan, plus the private-terms check in the
+    public repo, and the public-remote check in the private one. Leaves a hook it didn't write alone."""
+    if not (BRAIN / ".git").exists():
+        return "not a git repo; skipped"
+    d = git("rev-parse", "--git-path", "hooks", timeout=10).stdout.strip() or ".git/hooks"
+    hdir = BRAIN / d if not os.path.isabs(d) else Path(d)
+    cmd = f'"{Path(sys.executable).as_posix()}" "{Path(__file__).resolve().as_posix()}"'
+    done = []
+    for name, run in (("pre-commit", f"exec {cmd} scan"), ("pre-push", f'exec {cmd} prepush "$1" "$2"')):
+        hook = hdir / name
+        ours = hook.exists() and HOOK_MARK in read_text(hook)
+        if remove:
+            if ours:
+                hook.unlink()
+            done.append(f"{name} " + ("removed" if ours else "not ours; left alone"))
+            continue
+        if hook.exists() and not ours:
+            done.append(f"{name} already exists and isn't ours; left alone")
+            continue
+        hook.parent.mkdir(parents=True, exist_ok=True)
+        hook.write_text(f"#!/bin/sh\n{HOOK_MARK} (written by brain.py install; delete to turn off)\n{run}\n",
+                        encoding="utf-8", newline="\n")
+        os.chmod(hook, 0o755)
+        done.append(f"{name} hook installed")
+    return ", ".join(done) + f" ({role()} repo)"
+
+
 def install_hooks(settings, remove=False):
     data = {}
     if settings.exists() and read_text(settings).strip():
@@ -719,6 +1107,12 @@ def install_hooks(settings, remove=False):
             hooks.setdefault(ev, []).extend(h(name, t))
     if not hooks:
         del data["hooks"]
+    if not remove:
+        # read CLAUDE.md and AGENTS.md together, so a repo with its own CLAUDE.md still gets its project brain.
+        # old plugin id on purpose: Claude Code before v2.1.285 reads only this one, later versions read either.
+        pc = data.setdefault("pluginConfigs", {})
+        if not any(k in pc for k in ("agents-md@builtin", "cc-plugin-agents-md@builtin")):
+            pc["agents-md@builtin"] = {"options": {"instructionFiles": "claude-md-and-agents-md"}}
     settings.parent.mkdir(parents=True, exist_ok=True)
     settings.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 
@@ -731,6 +1125,16 @@ def cmd_install(a):
     # 1. search index support
     con, fts = db()
     say("sqlite fts5: " + ("ok" if fts else "missing, using slower LIKE search"))
+
+    if role() == "public":
+        say("NOTE: " + PUBLIC_MSG)
+    if public_remote_msg():
+        say("WARNING: " + public_remote_msg())
+
+    # 1b. secret scan: git pre-commit hook in the brain repo (sync scans on its own too)
+    say("secret scan: " + install_git_hook())
+    say("gitleaks: " + (shutil.which("gitleaks") or
+                        "not found, using the basic built-in scan. install gitleaks for a full scan (see README)"))
 
     # 2. global CLAUDE.md block (user's own content is preserved)
     cli = py_cmd()
@@ -756,6 +1160,17 @@ def cmd_install(a):
                 continue
             remove_link(dst)
         say(f"skill {name}: {link_dir(src, dst)}")
+
+    # 3b. rules: one link, so every rule in .claude/rules loads in every project
+    rules_src, rules_dst = BRAIN / ".claude" / "rules", home / "rules" / "brain"
+    if rules_src.exists():
+        rules_dst.parent.mkdir(parents=True, exist_ok=True)
+        if is_link(rules_dst):
+            remove_link(rules_dst)
+        if rules_dst.exists():
+            say(f"rules: a real folder already exists at {rules_dst}, skipped")
+        else:
+            say(f"rules: {link_dir(rules_src, rules_dst)} at {rules_dst}")
 
     # 4. repos
     tmpl = read_text(BRAIN / "projects" / "_template" / "AGENTS.md")
@@ -785,11 +1200,18 @@ def cmd_install(a):
             except OSError:
                 pass  # Windows without Developer Mode: CLAUDE.md import below still works for Claude
         cm = path / "CLAUDE.md"
+        cl = path / "CLAUDE.local.md"
         if not cm.exists() or PROJECT_MARK in read_text(cm):
             cm.write_text(f"{PROJECT_MARK}\n@{pb.as_posix()}\n", encoding="utf-8")
             made.append("CLAUDE.md")
+        elif is_link(ag):
+            say(f"repo {name}: has its own CLAUDE.md; the AGENTS.md link loads alongside it")
+        elif not cl.exists() or PROJECT_MARK in read_text(cl):
+            # no AGENTS.md link here (the repo has its own, or no symlinks on windows): import from the local file
+            cl.write_text(f"{PROJECT_MARK}\n@{pb.as_posix()}\n", encoding="utf-8")
+            made.append("CLAUDE.local.md")
         else:
-            say(f"repo {name}: has its own CLAUDE.md; use /load-project {name} there")
+            say(f"repo {name}: has its own CLAUDE.md and CLAUDE.local.md; use /load-project {name} there")
         ex = path / ".git" / "info" / "exclude"
         if ex.parent.exists() and made:
             cur = read_text(ex) if ex.exists() else ""
@@ -802,6 +1224,7 @@ def cmd_install(a):
     # 5. hooks
     install_hooks(home / "settings.json")
     say("hooks: PreCompact, SessionStart, SessionEnd, UserPromptSubmit, Stop added to ~/.claude/settings.json")
+    say("project instructions: CLAUDE.md and AGENTS.md load together (unless you already set it)")
 
     # 6. env var for humans and other tools
     if os.name == "nt":
@@ -815,6 +1238,7 @@ def cmd_install(a):
 
 def cmd_uninstall(a):
     install_hooks(expand("~/.claude/settings.json"), remove=True)
+    install_git_hook(remove=True)
     print("hooks removed. Skills links and CLAUDE.md block left in place (delete manually if wanted).")
 
 
@@ -847,6 +1271,22 @@ def main():
     s.add_argument("file")
     s.set_defaults(f=cmd_dedupe)
     sp.add_parser("prune").set_defaults(f=cmd_prune)
+    s = sp.add_parser("scan")
+    s.add_argument("--range", help="git range to scan, e.g. origin/main..HEAD (default: staged changes)")
+    s.set_defaults(f=cmd_scan)
+    s = sp.add_parser("scan-private")
+    s.add_argument("--range", help="git range (default: staged changes)")
+    s.add_argument("--tree", action="store_true", help="every tracked file as it is now")
+    s.set_defaults(f=cmd_scan_private)
+    s = sp.add_parser("prepush")
+    s.add_argument("remote", nargs="?")
+    s.add_argument("url", nargs="?")
+    s.set_defaults(f=cmd_prepush)
+    sp.add_parser("role").set_defaults(f=cmd_role)
+    s = sp.add_parser("terms")
+    s.add_argument("action", choices=["init", "check", "where"])
+    s.set_defaults(f=cmd_terms)
+    sp.add_parser("githook").set_defaults(f=cmd_githook)
     s = sp.add_parser("sync")
     s.add_argument("--pull-only", action="store_true")
     s.set_defaults(f=cmd_sync)
