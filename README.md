@@ -43,7 +43,7 @@ Windows-first; also macOS and Linux. Python standard library only; nothing to in
 
 1. Create your own **private** copy: **Use this template → Create a new repository → Private**. GitHub forks of public repos can't be made private, so use the template button rather than Fork.
    Then, in your copy, set `"sync_push": true` in `config.json`, put the word `private` in `BRAIN_ROLE`, and commit both. This template ships as public with sync off, so a session opened on the public repo saves nothing to it.
-2. Clone it, e.g. to `C:\Users\<you>\claude-brain`.
+2. Clone it, e.g. to `~/repos/claude-brain` (`C:\Users\<you>\repos\claude-brain` on Windows).
 3. **Windows:** double-click `install.cmd`. Running `.\install.ps1` directly fails on downloaded copies, because Windows blocks unsigned downloaded scripts. **macOS/Linux:** `./install.sh`.
 4. Restart Claude Code.
 

@@ -1,7 +1,7 @@
 # repos.txt (committed, shared by all your machines)
 # name | default path | git url (cloned if the path is missing)
-website   | ~/src/website           | https://github.com/you/website.git
-infra     | ~/src/infra             | https://github.com/you/infra.git
+website   | ~/repos/website           | https://github.com/you/website.git
+infra     | ~/repos/infra             | https://github.com/you/infra.git
 notes     | %USERPROFILE%\Documents\notes
 
 # repos.local.txt (gitignored, this machine only). Same format; overrides the path:

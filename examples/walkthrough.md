@@ -7,7 +7,7 @@ Output below is from a real test run, with paths shortened.
 ```
 > install.cmd
 python: C:\Users\you\AppData\Local\Programs\Python\Python311\python.exe
-brain: C:\Users\you\claude-brain
+brain: C:\Users\you\repos\claude-brain
   sqlite fts5: ok
   global CLAUDE.md: brain block written
   skill checkpoint: junction
