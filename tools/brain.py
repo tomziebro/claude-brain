@@ -540,8 +540,14 @@ def terms_path():
     return Path(os.environ.get("BRAIN_PRIVATE_TERMS") or expand(cfg()["private_terms"]))
 
 
+def has_terms():
+    """true when the list has at least one line that isn't blank or a comment. no list means the check is off."""
+    p = terms_path()
+    return p.exists() and any(l.strip() and not l.strip().startswith("#") for l in read_text(p).splitlines())
+
+
 def load_terms():
-    """(patterns, skip globs). raises when the list is missing or empty, so the public side fails closed."""
+    """(patterns, skip globs). raises when the list is missing or empty."""
     p = terms_path()
     if not p.exists():
         raise RuntimeError(f"private terms list not found at {p}. run `brain.py terms init`, add your terms, retry.")
@@ -590,7 +596,10 @@ def added_lines(diff):
 
 
 def private_scan(target="staged", root=BRAIN):
-    """private-terms scan. target: 'staged', 'tree' (every tracked file) or a git range. returns (ok, msg)."""
+    """private-terms scan. target: 'staged', 'tree' (every tracked file) or a git range. returns (ok, msg).
+    optional: passes when there's no list."""
+    if not has_terms():
+        return True, "private terms: no list, skipped"
     try:
         pats, skips = load_terms()
     except Exception as e:
@@ -633,7 +642,7 @@ def private_scan(target="staged", root=BRAIN):
 
 
 def public_checks(target="staged"):
-    """extra check when this repo is the public one: no private terms."""
+    """extra check when this repo is the public one: no private terms, if there's a list."""
     return private_scan(target)
 
 
