@@ -37,12 +37,12 @@ Windows-first; also macOS and Linux. Python standard library only; nothing to in
 - **SessionEnd** indexes the transcript and syncs.
 - **UserPromptSubmit** nudges a `/checkpoint` every 15 prompts.
 
-**Skills** (in `.claude/skills/`): `/checkpoint`, `/recall`, `/load-project`, `/consolidate`, `/remember`.
+**Skills** (in `.claude/skills/`): `/checkpoint`, `/recall`, `/load-project`, `/consolidate`, `/remember`, `/save-state`.
 
 ## Install
 
 1. Create your own **private** copy: **Use this template → Create a new repository → Private**. GitHub forks of public repos can't be made private, so use the template button rather than Fork.
-   Then, in your copy, set `"sync_push": true` in `config.json` and commit it. This template ships with sync off, so a session opened on the public repo can't push notes to it.
+   Then, in your copy, set `"sync_push": true` in `config.json`, put the word `private` in `BRAIN_ROLE`, and commit both. This template ships as public with sync off, so a session opened on the public repo saves nothing to it.
 2. Clone it, e.g. to `C:\Users\<you>\claude-brain`.
 3. **Windows:** double-click `install.cmd`. Running `.\install.ps1` directly fails on downloaded copies, because Windows blocks unsigned downloaded scripts. **macOS/Linux:** `./install.sh`.
 4. Restart Claude Code.
@@ -161,6 +161,18 @@ check it with `python tools/brain.py scan`. a false alarm... add `gitleaks:allow
 
 if a secret was already pushed, deleting it isn't enough. rotate the token first.
 
+### private and public copies
+
+if you keep a private brain and publish a public template from it, a buffer keeps the two apart. nothing private should ever cross.
+
+1. **a marker in each repo.** `BRAIN_ROLE` holds one word, `private` or `public`. a missing or unknown marker counts as public, so a mistake fails safe. in a public repo, sync, checkpoints, dedupe and the pre-compaction snapshot write nothing, and the writing skills (save-state, remember, checkpoint, consolidate) stop at their first step. `python tools/brain.py role` prints it.
+2. **one way only.** you never edit the public repo by hand. in the private brain, run `python tools/brain.py export-public --to <your public clone>`. it copies only the tracked files in `public-allowlist.txt`, and never `BRAIN_ROLE`, `config.json`, `core/`, `projects/`, `checkpoints/` or `repos.txt`. it scans every file for private terms and secrets first, and copies nothing if it finds one. it leaves the changes staged in the public clone for you to read and commit. the public pre-commit hook takes only a commit that matches the last export. to commit there by hand once: `BRAIN_ALLOW_MANUAL=1 git commit ...`.
+3. **a private terms tripwire.** a list of words that must never go public: your name, family, employer, companies, address, emails. it lives outside every repo, at `~/.config/brain/private-terms.txt` (`"private_terms"` in config, or `BRAIN_PRIVATE_TERMS`). `python tools/brain.py terms init` writes a starter file, `terms check` counts it. the public repo's pre-commit and pre-push hooks block any commit, file name or commit message that has one of the words, and block everything when the list is missing. matching is case-insensitive and whole-word, and a space also matches `-`, `_`, `.` or nothing. `skip: LICENSE` leaves a file out. the hooks print the file and line, never the word.
+4. **a wrong-remote check.** `"public_repo"` in the private brain's config (e.g. `you/claude-brain`) makes sync and the pre-push hook refuse to push the private brain there.
+5. **ci on the public repo.** the workflow also scans every file and every pushed commit for private terms when `BRAIN_ROLE` is public. add the list as a repository secret named `PRIVATE_TERMS` (settings, secrets and variables, actions), one term per line. without it the check fails. the log names the file and line only.
+
+hooks can be skipped with `--no-verify`. ci is the backstop for that, so add the secret.
+
 ## Config
 
 Defaults are in `config.json`. Override them per machine in `.local/config.json`.
@@ -176,6 +188,8 @@ Defaults are in `config.json`. Override them per machine in `.local/config.json`
 | `remote` / `branch` | `origin` / `main` | where sync pulls from and pushes to |
 | `cap_warn` | 0.8 | fraction of a file's cap that triggers a consolidate nudge |
 | `secret_scan` | `auto` | `auto`: gitleaks if installed, else basic scan. `gitleaks`: require gitleaks. `off`: no scan |
+| `private_terms` | `~/.config/brain/private-terms.txt` | words the public repo blocks. keep it outside every repo |
+| `public_repo` | empty | `owner/name` of your public copy. the private brain refuses to push there |
 
 Uninstall the hooks with `python tools/brain.py uninstall`.
 

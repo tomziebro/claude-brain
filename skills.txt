@@ -4,3 +4,4 @@ recall
 load-project
 consolidate
 remember
+save-state
