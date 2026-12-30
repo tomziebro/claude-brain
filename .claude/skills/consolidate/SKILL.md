@@ -2,6 +2,7 @@
 name: consolidate
 description: Shrink brain files that are near their size cap by merging related lines and dropping stale ones. Use when a brain nudge reports a file over 80% of its cap, or when the user asks to clean up or consolidate memory.
 ---
+0. Run `<brain-cli> role`. If it prints public, stop: this is the public repo and nothing is saved there. Tell the user in one line.
 1. Run `<brain-cli> stats`. Work only on files flagged `!!`.
 2. For each: run `<brain-cli> dedupe <file>` (removes exact duplicates), then rewrite the file:
    - Merge lines about the same subject into one; keep the newest date.

@@ -3,3 +3,5 @@
 repos.local.txt
 __pycache__/
 *.pyc
+# the private terms list never goes in a repo
+*private-terms*
